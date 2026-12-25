@@ -604,14 +604,136 @@
 use num_bigint::BigUint;
 use std::fmt::{self, Alignment, Formatter};
 
-const SPACE_PADDING: &str = concat!(
-    "                                ",
-    "                                ",
-);
-const ZERO_PADDING: &str = concat!(
-    "00000000000000000000000000000000",
-    "00000000000000000000000000000000",
-);
+mod dynamic;
+pub(super) use dynamic::write;
+
+#[derive(Default)]
+struct FormatSpec {
+    width: usize,
+    precision: Option<usize>,
+    alignment: Option<Alignment>,
+    alternate: bool,
+    zero: bool,
+    plus: bool,
+    space: bool,
+}
+
+impl FormatSpec {
+    fn from_formatter(f: &Formatter<'_>, space: bool) -> Self {
+        Self {
+            width: f.width().unwrap_or_default(),
+            precision: f.precision(),
+            alignment: f.align(),
+            alternate: f.alternate(),
+            zero: f.sign_aware_zero_pad(),
+            plus: f.sign_plus(),
+            space,
+        }
+    }
+
+    fn sign(&self, negative: bool) -> &'static str {
+        if negative {
+            "-"
+        } else if self.plus {
+            "+"
+        } else if self.space {
+            " "
+        } else {
+            ""
+        }
+    }
+
+    fn bytes<O: Output>(mut self, out: &mut O, body: &[u8]) -> Result<(), O::Error> {
+        self.zero = false;
+        out.field(self.padded(Field {
+            body,
+            ..Field::default()
+        }))
+    }
+
+    fn padded<'a>(&self, mut field: Field<'a>) -> Field<'a> {
+        let padding = self.width.saturating_sub(field.len());
+        match self.alignment.unwrap_or(Alignment::Right) {
+            Alignment::Right if self.zero => field.leading_zeros += padding,
+            Alignment::Right => field.left = padding,
+            Alignment::Left => field.right = padding,
+            Alignment::Center => {
+                field.left = padding / 2;
+                field.right = padding - field.left;
+            }
+        }
+        field
+    }
+}
+
+// Keep padding separate from the significant digits, even for very large fields.
+#[derive(Default)]
+struct Field<'a> {
+    left: usize,
+    sign: &'static str,
+    prefix: &'static str,
+    leading_zeros: usize,
+    body: &'a [u8],
+    trailing_zeros: usize,
+    exponent: &'a str,
+    right: usize,
+}
+
+impl Field<'_> {
+    fn len(&self) -> usize {
+        self.left
+            + self.sign.len()
+            + self.prefix.len()
+            + self.leading_zeros
+            + self.body.len()
+            + self.trailing_zeros
+            + self.exponent.len()
+            + self.right
+    }
+
+    fn write<E>(&self, mut emit: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
+        fn repeat<E>(
+            emit: &mut impl FnMut(&[u8]) -> Result<(), E>,
+            chunk: &[u8],
+            mut count: usize,
+        ) -> Result<(), E> {
+            while count != 0 {
+                let n = count.min(chunk.len());
+                emit(&chunk[..n])?;
+                count -= n;
+            }
+            Ok(())
+        }
+
+        repeat(&mut emit, &[b' '; 1024], self.left)?;
+        emit(self.sign.as_bytes())?;
+        emit(self.prefix.as_bytes())?;
+        repeat(&mut emit, &[b'0'; 1024], self.leading_zeros)?;
+        emit(self.body)?;
+        repeat(&mut emit, &[b'0'; 1024], self.trailing_zeros)?;
+        emit(self.exponent.as_bytes())?;
+        repeat(&mut emit, &[b' '; 1024], self.right)
+    }
+}
+
+trait Output {
+    type Error;
+
+    fn field(&mut self, field: Field<'_>) -> Result<(), Self::Error>;
+}
+
+impl Output for Formatter<'_> {
+    type Error = fmt::Error;
+
+    fn field(&mut self, field: Field<'_>) -> fmt::Result {
+        field.write(|bytes| {
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            self.write_str(std::str::from_utf8(bytes).map_err(|_| fmt::Error)?)
+        })
+    }
+}
 
 mod private {
     pub trait SealedSigned: Copy {
@@ -761,11 +883,10 @@ impl<T: SignedValue> Signed<T> {
 impl<T: SignedValue> fmt::Display for Signed<T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let value = self.value.to_i128();
-        write_integer(
+        FormatSpec::from_formatter(f, self.space_sign).integer(
             f,
             value.unsigned_abs(),
             value.is_negative(),
-            self.space_sign,
             Base::Decimal,
         )
     }
@@ -790,25 +911,25 @@ pub struct Unsigned<T: UnsignedValue> {
 
 impl<T: UnsignedValue> fmt::Display for Unsigned<T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write_integer(f, self.value.to_u128(), false, false, Base::Decimal)
+        FormatSpec::from_formatter(f, false).integer(f, self.value.to_u128(), false, Base::Decimal)
     }
 }
 
 impl<T: UnsignedValue> fmt::Octal for Unsigned<T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write_integer(f, self.value.to_u128(), false, false, Base::Octal)
+        FormatSpec::from_formatter(f, false).integer(f, self.value.to_u128(), false, Base::Octal)
     }
 }
 
 impl<T: UnsignedValue> fmt::LowerHex for Unsigned<T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write_integer(f, self.value.to_u128(), false, false, Base::LowerHex)
+        FormatSpec::from_formatter(f, false).integer(f, self.value.to_u128(), false, Base::LowerHex)
     }
 }
 
 impl<T: UnsignedValue> fmt::UpperHex for Unsigned<T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write_integer(f, self.value.to_u128(), false, false, Base::UpperHex)
+        FormatSpec::from_formatter(f, false).integer(f, self.value.to_u128(), false, Base::UpperHex)
     }
 }
 
@@ -850,12 +971,7 @@ impl<T: FixedValue> Fixed<T> {
 
 impl<T: FixedValue> fmt::Display for Fixed<T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write_fixed(
-            f,
-            FloatParts::from_value(self.value),
-            self.space_sign,
-            false,
-        )
+        FormatSpec::from_formatter(f, self.space_sign).float(f, self.value, b'f')
     }
 }
 
@@ -893,7 +1009,7 @@ impl<T: FixedValue> FixedUpper<T> {
 
 impl<T: FixedValue> fmt::Display for FixedUpper<T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write_fixed(f, FloatParts::from_value(self.value), self.space_sign, true)
+        FormatSpec::from_formatter(f, self.space_sign).float(f, self.value, b'F')
     }
 }
 
@@ -933,18 +1049,13 @@ impl<T: FixedValue> Scientific<T> {
 
 impl<T: FixedValue> fmt::LowerExp for Scientific<T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write_scientific(
-            f,
-            FloatParts::from_value(self.value),
-            self.space_sign,
-            false,
-        )
+        FormatSpec::from_formatter(f, self.space_sign).float(f, self.value, b'e')
     }
 }
 
 impl<T: FixedValue> fmt::UpperExp for Scientific<T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write_scientific(f, FloatParts::from_value(self.value), self.space_sign, true)
+        FormatSpec::from_formatter(f, self.space_sign).float(f, self.value, b'E')
     }
 }
 
@@ -983,12 +1094,7 @@ impl<T: FixedValue> General<T> {
 
 impl<T: FixedValue> fmt::Display for General<T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write_general(
-            f,
-            FloatParts::from_value(self.value),
-            self.space_sign,
-            false,
-        )
+        FormatSpec::from_formatter(f, self.space_sign).float(f, self.value, b'g')
     }
 }
 
@@ -1026,7 +1132,7 @@ impl<T: FixedValue> GeneralUpper<T> {
 
 impl<T: FixedValue> fmt::Display for GeneralUpper<T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write_general(f, FloatParts::from_value(self.value), self.space_sign, true)
+        FormatSpec::from_formatter(f, self.space_sign).float(f, self.value, b'G')
     }
 }
 
@@ -1067,18 +1173,13 @@ impl<T: FixedValue> HexFloat<T> {
 
 impl<T: FixedValue> fmt::LowerHex for HexFloat<T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write_hex_float::<T>(
-            f,
-            FloatParts::from_value(self.value),
-            self.space_sign,
-            false,
-        )
+        FormatSpec::from_formatter(f, self.space_sign).float(f, self.value, b'a')
     }
 }
 
 impl<T: FixedValue> fmt::UpperHex for HexFloat<T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write_hex_float::<T>(f, FloatParts::from_value(self.value), self.space_sign, true)
+        FormatSpec::from_formatter(f, self.space_sign).float(f, self.value, b'A')
     }
 }
 
@@ -1099,37 +1200,22 @@ pub struct ByteString<'a> {
     value: &'a [i8],
 }
 
+fn string_bytes(value: &[i8], precision: Option<usize>) -> Option<&[u8]> {
+    let bytes: &[u8] = bytemuck::cast_slice(value);
+    let selected = &bytes[..precision.unwrap_or(bytes.len()).min(bytes.len())];
+    if let Some(nul) = selected.iter().position(|&byte| byte == 0) {
+        Some(&selected[..nul])
+    } else if precision == Some(selected.len()) {
+        Some(selected)
+    } else {
+        None
+    }
+}
+
 impl fmt::Display for ByteString<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let bytes: &[u8] = bytemuck::cast_slice(self.value);
-        let selected = match f.precision() {
-            Some(0) => &bytes[..0],
-            Some(precision) => {
-                let within_precision = &bytes[..bytes.len().min(precision)];
-                if let Some(nul) = within_precision.iter().position(|&byte| byte == 0) {
-                    &within_precision[..nul]
-                } else if bytes.len() >= precision {
-                    &bytes[..precision]
-                } else {
-                    return Err(fmt::Error);
-                }
-            }
-            None => {
-                let nul = bytes.iter().position(|&byte| byte == 0).ok_or(fmt::Error)?;
-                &bytes[..nul]
-            }
-        };
-        let text = std::str::from_utf8(selected).map_err(|_| fmt::Error)?;
-
-        let padding = f.width().unwrap_or_default().saturating_sub(selected.len());
-        let (left_spaces, right_spaces) = match f.align().unwrap_or(Alignment::Right) {
-            Alignment::Left => (0, padding),
-            Alignment::Right => (padding, 0),
-            Alignment::Center => (padding / 2, padding - padding / 2),
-        };
-        write_repeated(f, SPACE_PADDING, left_spaces)?;
-        f.write_str(text)?;
-        write_repeated(f, SPACE_PADDING, right_spaces)
+        let body = string_bytes(self.value, f.precision()).ok_or(fmt::Error)?;
+        FormatSpec::from_formatter(f, false).bytes(f, body)
     }
 }
 
@@ -1140,11 +1226,9 @@ enum FloatParts {
         significand: u128,
         binary_exponent: i32,
     },
-    Infinite {
+    Nonfinite {
         negative: bool,
-    },
-    Nan {
-        negative: bool,
+        nan: bool,
     },
 }
 
@@ -1171,10 +1255,9 @@ impl FloatParts {
         let fraction = bits & fraction_mask;
 
         if exponent_field == exponent_mask {
-            return if fraction == 0 {
-                Self::Infinite { negative }
-            } else {
-                Self::Nan { negative }
+            return Self::Nonfinite {
+                negative,
+                nan: fraction != 0,
             };
         }
 
@@ -1194,153 +1277,97 @@ impl FloatParts {
     }
 }
 
-fn write_fixed(
-    f: &mut Formatter<'_>,
-    parts: FloatParts,
-    space_sign: bool,
-    uppercase: bool,
-) -> fmt::Result {
-    let (negative, body, finite) = match parts {
-        FloatParts::Finite {
-            negative,
-            significand,
-            binary_exponent,
-        } => (
-            negative,
-            fixed_body(
+impl FormatSpec {
+    fn float<O: Output, T: FixedValue>(
+        mut self,
+        out: &mut O,
+        value: T,
+        conversion: u8,
+    ) -> Result<(), O::Error> {
+        let uppercase = conversion.is_ascii_uppercase();
+        let kind = conversion.to_ascii_lowercase();
+        let (negative, significand, binary_exponent) = match FloatParts::from_value(value) {
+            FloatParts::Finite {
+                negative,
                 significand,
                 binary_exponent,
-                f.precision().unwrap_or(6),
-                f.alternate(),
-            ),
-            true,
-        ),
-        FloatParts::Infinite { negative } => (
-            negative,
-            if uppercase { "INF" } else { "inf" }.to_owned(),
-            false,
-        ),
-        FloatParts::Nan { negative } => (
-            negative,
-            if uppercase { "NAN" } else { "nan" }.to_owned(),
-            false,
-        ),
-    };
+            } => (negative, significand, binary_exponent),
+            FloatParts::Nonfinite { negative, nan } => {
+                let body = match (nan, uppercase) {
+                    (true, true) => b"NAN",
+                    (true, false) => b"nan",
+                    (false, true) => b"INF",
+                    (false, false) => b"inf",
+                };
+                self.zero = false;
+                return out.field(self.padded(Field {
+                    sign: self.sign(negative),
+                    body,
+                    ..Field::default()
+                }));
+            }
+        };
 
-    write_float_field(f, negative, &body, finite, space_sign)
-}
-
-fn write_scientific(
-    f: &mut Formatter<'_>,
-    parts: FloatParts,
-    space_sign: bool,
-    uppercase: bool,
-) -> fmt::Result {
-    let (negative, body, finite) = match parts {
-        FloatParts::Finite {
-            negative,
-            significand,
-            binary_exponent,
-        } => (
-            negative,
-            scientific_body(
+        // Beyond the exact expansion of the smallest subnormal, additional digits
+        // are zeros. Stream those directly instead of building enormous powers.
+        let limit = if kind == b'a' {
+            (T::HEX_FRACTION_BITS / 4) as usize
+        } else {
+            (T::HEX_FRACTION_BITS as i32 - T::HEX_MIN_NORMAL_EXPONENT) as usize
+        };
+        let requested = self.precision.unwrap_or(6);
+        let precision = requested.min(limit);
+        let body = match kind {
+            b'f' => fixed_body(significand, binary_exponent, precision, self.alternate),
+            b'e' => scientific_body(
                 significand,
                 binary_exponent,
-                f.precision().unwrap_or(6),
-                f.alternate(),
+                precision,
+                self.alternate,
                 uppercase,
             ),
-            true,
-        ),
-        FloatParts::Infinite { negative } => (
-            negative,
-            if uppercase { "INF" } else { "inf" }.to_owned(),
-            false,
-        ),
-        FloatParts::Nan { negative } => (
-            negative,
-            if uppercase { "NAN" } else { "nan" }.to_owned(),
-            false,
-        ),
-    };
-
-    write_float_field(f, negative, &body, finite, space_sign)
-}
-
-fn write_general(
-    f: &mut Formatter<'_>,
-    parts: FloatParts,
-    space_sign: bool,
-    uppercase: bool,
-) -> fmt::Result {
-    let (negative, body, finite) = match parts {
-        FloatParts::Finite {
-            negative,
-            significand,
-            binary_exponent,
-        } => (
-            negative,
-            general_body(
+            b'g' => general_body(
                 significand,
                 binary_exponent,
-                f.precision().unwrap_or(6).max(1),
-                f.alternate(),
+                precision.max(1),
+                self.alternate,
                 uppercase,
             ),
-            true,
-        ),
-        FloatParts::Infinite { negative } => (
-            negative,
-            if uppercase { "INF" } else { "inf" }.to_owned(),
-            false,
-        ),
-        FloatParts::Nan { negative } => (
-            negative,
-            if uppercase { "NAN" } else { "nan" }.to_owned(),
-            false,
-        ),
-    };
-
-    write_float_field(f, negative, &body, finite, space_sign)
-}
-
-fn write_hex_float<T: FixedValue>(
-    f: &mut Formatter<'_>,
-    parts: FloatParts,
-    space_sign: bool,
-    uppercase: bool,
-) -> fmt::Result {
-    match parts {
-        FloatParts::Finite {
-            negative,
-            significand,
-            binary_exponent,
-        } => {
-            let body = hex_float_body(
+            b'a' => hex_float_body(
                 significand,
                 binary_exponent,
                 T::HEX_FRACTION_BITS,
                 T::HEX_MIN_NORMAL_EXPONENT,
-                f.precision(),
-                f.alternate(),
+                self.precision.map(|p| p.min(limit)),
+                self.alternate,
                 uppercase,
-            );
-            write_hex_float_field(f, negative, &body, space_sign, uppercase)
-        }
-        FloatParts::Infinite { negative } => write_float_field(
-            f,
-            negative,
-            if uppercase { "INF" } else { "inf" },
-            false,
-            space_sign,
-        ),
-        FloatParts::Nan { negative } => write_float_field(
-            f,
-            negative,
-            if uppercase { "NAN" } else { "nan" },
-            false,
-            space_sign,
-        ),
+            ),
+            _ => unreachable!(),
+        };
+        let trailing_zeros = if kind == b'g' && !self.alternate {
+            0
+        } else {
+            requested - precision
+        };
+        let (mantissa, exponent) = if trailing_zeros == 0 {
+            (body.as_str(), "")
+        } else {
+            let marker = if kind == b'a' { ['p', 'P'] } else { ['e', 'E'] };
+            body.split_at(body.find(marker).unwrap_or(body.len()))
+        };
+        let prefix = match conversion {
+            b'a' => "0x",
+            b'A' => "0X",
+            _ => "",
+        };
+        out.field(self.padded(Field {
+            sign: self.sign(negative),
+            prefix,
+            body: mantissa.as_bytes(),
+            trailing_zeros,
+            exponent,
+            ..Field::default()
+        }))
     }
 }
 
@@ -1432,86 +1459,6 @@ fn padded_hex_digits(value: u128, width: usize, uppercase: bool) -> String {
     padded.extend(std::iter::repeat_n('0', width - digits.len()));
     padded.push_str(&digits);
     padded
-}
-
-fn write_hex_float_field(
-    f: &mut Formatter<'_>,
-    negative: bool,
-    body: &str,
-    space_sign: bool,
-    uppercase: bool,
-) -> fmt::Result {
-    let sign = if negative {
-        "-"
-    } else if f.sign_plus() {
-        "+"
-    } else if space_sign {
-        " "
-    } else {
-        ""
-    };
-    let prefix = if uppercase { "0X" } else { "0x" };
-    let content_width = sign.len() + prefix.len() + body.len();
-    let padding = f.width().unwrap_or_default().saturating_sub(content_width);
-    let alignment = f.align().unwrap_or(Alignment::Right);
-    let zero_padding = f.sign_aware_zero_pad() && alignment == Alignment::Right;
-    let (left_spaces, right_spaces) = if zero_padding {
-        (0, 0)
-    } else {
-        match alignment {
-            Alignment::Left => (0, padding),
-            Alignment::Right => (padding, 0),
-            Alignment::Center => (padding / 2, padding - padding / 2),
-        }
-    };
-
-    write_repeated(f, SPACE_PADDING, left_spaces)?;
-    f.write_str(sign)?;
-    f.write_str(prefix)?;
-    if zero_padding {
-        write_repeated(f, ZERO_PADDING, padding)?;
-    }
-    f.write_str(body)?;
-    write_repeated(f, SPACE_PADDING, right_spaces)
-}
-
-fn write_float_field(
-    f: &mut Formatter<'_>,
-    negative: bool,
-    body: &str,
-    finite: bool,
-    space_sign: bool,
-) -> fmt::Result {
-    let sign = if negative {
-        "-"
-    } else if f.sign_plus() {
-        "+"
-    } else if space_sign {
-        " "
-    } else {
-        ""
-    };
-    let content_width = sign.len() + body.len();
-    let padding = f.width().unwrap_or_default().saturating_sub(content_width);
-    let alignment = f.align().unwrap_or(Alignment::Right);
-    let zero_padding = finite && f.sign_aware_zero_pad() && alignment == Alignment::Right;
-    let (left_spaces, right_spaces) = if zero_padding {
-        (0, 0)
-    } else {
-        match alignment {
-            Alignment::Left => (0, padding),
-            Alignment::Right => (padding, 0),
-            Alignment::Center => (padding / 2, padding - padding / 2),
-        }
-    };
-
-    write_repeated(f, SPACE_PADDING, left_spaces)?;
-    f.write_str(sign)?;
-    if zero_padding {
-        write_repeated(f, ZERO_PADDING, padding)?;
-    }
-    f.write_str(body)?;
-    write_repeated(f, SPACE_PADDING, right_spaces)
 }
 
 fn scientific_body(
@@ -1813,92 +1760,56 @@ impl Base {
     }
 }
 
-fn write_integer(
-    f: &mut Formatter<'_>,
-    magnitude: u128,
-    negative: bool,
-    space_sign: bool,
-    base: Base,
-) -> fmt::Result {
-    let mut digit_buffer = [0_u8; 128];
-    let mut digit_start = digit_buffer.len();
-    let precision = f.precision();
+impl FormatSpec {
+    fn integer<O: Output>(
+        mut self,
+        out: &mut O,
+        magnitude: u128,
+        negative: bool,
+        base: Base,
+    ) -> Result<(), O::Error> {
+        let mut digit_buffer = [0_u8; 128];
+        let mut digit_start = digit_buffer.len();
+        let precision = self.precision;
 
-    if magnitude != 0 || precision != Some(0) {
-        let radix = base.radix();
-        let mut remaining = magnitude;
-        loop {
-            digit_start -= 1;
-            digit_buffer[digit_start] = base.digit(remaining % radix);
-            remaining /= radix;
-            if remaining == 0 {
-                break;
+        if magnitude != 0 || precision != Some(0) {
+            let radix = base.radix();
+            let mut remaining = magnitude;
+            loop {
+                digit_start -= 1;
+                digit_buffer[digit_start] = base.digit(remaining % radix);
+                remaining /= radix;
+                if remaining == 0 {
+                    break;
+                }
             }
         }
-    }
 
-    let digits = &digit_buffer[digit_start..];
-    let mut precision_zeros = precision.unwrap_or_default().saturating_sub(digits.len());
-    let alternate = f.alternate();
+        let digits = &digit_buffer[digit_start..];
+        let mut precision_zeros = precision.unwrap_or_default().saturating_sub(digits.len());
+        let alternate = self.alternate;
 
-    if alternate && base == Base::Octal && precision_zeros == 0 && digits.first() != Some(&b'0') {
-        precision_zeros = 1;
-    }
-
-    let prefix = if alternate && magnitude != 0 {
-        match base {
-            Base::LowerHex => "0x",
-            Base::UpperHex => "0X",
-            Base::Decimal | Base::Octal => "",
+        if alternate && base == Base::Octal && precision_zeros == 0 && digits.first() != Some(&b'0')
+        {
+            precision_zeros = 1;
         }
-    } else {
-        ""
-    };
-    let sign = if negative {
-        "-"
-    } else if f.sign_plus() {
-        "+"
-    } else if space_sign {
-        " "
-    } else {
-        ""
-    };
 
-    let content_width = sign.len() + prefix.len() + precision_zeros + digits.len();
-    let padding = f.width().unwrap_or_default().saturating_sub(content_width);
-    let alignment = f.align().unwrap_or(Alignment::Right);
-    let zero_padding =
-        f.sign_aware_zero_pad() && precision.is_none() && alignment == Alignment::Right;
-
-    let (left_spaces, right_spaces) = if zero_padding {
-        (0, 0)
-    } else {
-        match alignment {
-            Alignment::Left => (0, padding),
-            Alignment::Right => (padding, 0),
-            Alignment::Center => (padding / 2, padding - padding / 2),
-        }
-    };
-
-    write_repeated(f, SPACE_PADDING, left_spaces)?;
-    f.write_str(sign)?;
-    f.write_str(prefix)?;
-    if zero_padding {
-        write_repeated(f, ZERO_PADDING, padding)?;
+        let prefix = if alternate && magnitude != 0 {
+            match base {
+                Base::LowerHex => "0x",
+                Base::UpperHex => "0X",
+                Base::Decimal | Base::Octal => "",
+            }
+        } else {
+            ""
+        };
+        self.zero &= precision.is_none();
+        out.field(self.padded(Field {
+            sign: self.sign(negative),
+            prefix,
+            leading_zeros: precision_zeros,
+            body: digits,
+            ..Field::default()
+        }))
     }
-    write_repeated(f, ZERO_PADDING, precision_zeros)?;
-    // SAFETY: `digits` contains only ASCII bytes produced by `Base::digit`.
-    f.write_str(unsafe { std::str::from_utf8_unchecked(digits) })?;
-    write_repeated(f, SPACE_PADDING, right_spaces)
-}
-
-fn write_repeated(f: &mut Formatter<'_>, chunk: &str, mut count: usize) -> fmt::Result {
-    while count >= chunk.len() {
-        f.write_str(chunk)?;
-        count -= chunk.len();
-    }
-    if count != 0 {
-        f.write_str(&chunk[..count])?;
-    }
-    Ok(())
 }

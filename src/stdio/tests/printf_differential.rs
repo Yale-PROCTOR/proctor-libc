@@ -3,6 +3,8 @@
 
 use std::ffi::CStr;
 
+use crate::Argument::{self, Double, Int, Long, UInt, ULong};
+
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngSeed};
 
@@ -2076,5 +2078,230 @@ proptest! {
     #[test]
     fn generated_f64_hex_float_values_match_libc(bits in any::<u64>()) {
         check_hex_float_f64(f64::from_bits(bits));
+    }
+}
+
+macro_rules! compare_dynamic {
+    ($format:expr, $args:expr, $($name:ident = $native:expr),+ $(,)?) => {{
+        let format = CStr::from_bytes_with_nul($format).unwrap();
+        let mut reference = [0_u8; 8192];
+        $(let $name = $native;)+
+        // SAFETY: Each invocation pairs a fixed format with its promoted C
+        // argument types. String pointers remain readable through the required
+        // precision or NUL. The destination has the stated writable capacity.
+        let count = unsafe {
+            libc::snprintf(
+                reference.as_mut_ptr().cast(),
+                reference.len(),
+                format.as_ptr(),
+                $($name),+
+            )
+        };
+        assert!(count >= 0 && (count as usize) < reference.len(), "{format:?}");
+        let mut actual = Vec::new();
+        let written = super::unwrap_stdio(crate::fprintf(
+            &mut actual,
+            bytemuck::cast_slice(format.to_bytes_with_nul()),
+            $args,
+        ));
+        assert_eq!(written, count, "{format:?}");
+        assert_eq!(actual, &reference[..count as usize], "{format:?}");
+    }};
+}
+
+#[test]
+fn dynamic_integer_lengths_and_promotions_match_libc() {
+    compare_dynamic!(
+        b"%+6hhd|%hhu|% hi|%#ho|%i|%.0u|%#.0o|%#08x|%-#9X\0",
+        &[
+            Int(-128),
+            Int(255),
+            Int(32767),
+            Int(65535),
+            Int(i32::MIN),
+            UInt(0),
+            UInt(0),
+            UInt(0x12),
+            UInt(0xab)
+        ],
+        a = -128_i32,
+        b = 255_i32,
+        c = 32767_i32,
+        d = 65535_i32,
+        e = i32::MIN,
+        f = 0_u32,
+        g = 0_u32,
+        h = 0x12_u32,
+        i = 0xab_u32,
+    );
+    compare_dynamic!(
+        b"%ld|%lu|%lld|%llu|%jd|%ju|%zd|%zu|%td|%tu\0",
+        &[
+            Long(-12345),
+            ULong(98765),
+            Long(i64::MIN),
+            ULong(u64::MAX),
+            Long(i64::MAX),
+            ULong(u64::MAX),
+            Long(isize::MIN as i64),
+            ULong(usize::MAX as u64),
+            Long(isize::MAX as i64),
+            ULong(usize::MAX as u64),
+        ],
+        a = -12345 as libc::c_long,
+        b = 98765 as libc::c_ulong,
+        c = libc::c_longlong::MIN,
+        d = libc::c_ulonglong::MAX,
+        e = libc::intmax_t::MAX,
+        f = libc::uintmax_t::MAX,
+        g = libc::ssize_t::MIN,
+        h = libc::size_t::MAX,
+        i = libc::ptrdiff_t::MAX,
+        j = usize::MAX,
+    );
+}
+
+#[test]
+fn dynamic_positional_and_bounded_byte_fields_match_libc() {
+    let text = [65_i8, -1, -128, 66];
+    compare_dynamic!(
+        b"%3$*2$.*1$s %% %4$+05d %3$.*1$s\0",
+        &[Int(4), Int(-10), Argument::String(&text), Int(-1)],
+        precision = 4_i32,
+        width = -10_i32,
+        s = text.as_ptr().cast::<libc::c_char>(),
+        n = -1_i32,
+    );
+    compare_dynamic!(
+        b"%3$+0*1$.*2$lf|%3$E|%3$g|%3$#F\0",
+        &[Int(15), Int(3), Double(-1.125)],
+        width = 15_i32,
+        precision = 3_i32,
+        value = -1.125_f64,
+    );
+}
+
+#[test]
+fn dynamic_float_fields_match_libc() {
+    for value in [
+        -0.0,
+        f64::from_bits(1),
+        f64::MIN_POSITIVE,
+        0.125,
+        -3.5,
+        1.0e-5,
+        1.0e20,
+        f64::MAX,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        -f64::NAN,
+    ] {
+        compare_dynamic!(
+            b"%+#016.0f|%- #18.5F|%#.0e|%+.16lE|% 020.9g|%#.4G\0",
+            &[Double(value); 6],
+            a = value,
+            b = value,
+            c = value,
+            d = value,
+            e = value,
+            f = value,
+        );
+        compare_dynamic!(
+            b"%.1200f|%.1200E|%#.1200g\0",
+            &[Double(value); 3],
+            a = value,
+            b = value,
+            c = value,
+        );
+        #[cfg(target_env = "gnu")]
+        compare_dynamic!(
+            b"%a|%+020.4A|%-#15.0a|%.48A\0",
+            &[Double(value); 4],
+            a = value,
+            b = value,
+            c = value,
+            d = value,
+        );
+    }
+}
+
+#[cfg(target_env = "gnu")]
+#[test]
+fn dynamic_pointer_fields_match_gnu_libc() {
+    let mut byte = 1_u8;
+    for address in [std::ptr::null_mut(), (&raw mut byte).cast::<libc::c_void>()] {
+        compare_dynamic!(
+            b"%p|%24p|%-24p\0",
+            &[Argument::Pointer(address as usize); 3],
+            a = address,
+            b = address,
+            c = address,
+        );
+    }
+}
+
+proptest! {
+    #![proptest_config(proptest_config())]
+
+    #[test]
+    fn dynamic_integer_stars_match_libc(
+        width in -90_i32..=90, precision in -8_i32..=60,
+        signed in any::<i32>(), unsigned in any::<u32>(),
+    ) {
+        compare_dynamic!(
+            b"%+0*.*d|%#0*.*x|%#*.*o\0",
+            &[Int(width), Int(precision), Int(signed),
+              Int(width), Int(precision), UInt(unsigned),
+              Int(width), Int(precision), UInt(unsigned)],
+            a = width, b = precision, c = signed,
+            d = width, e = precision, f = unsigned,
+            g = width, h = precision, i = unsigned,
+        );
+    }
+
+    #[test]
+    fn dynamic_float_stars_match_libc(
+        width in -85_i32..=85, precision in -5_i32..=36,
+        bits in any::<u64>(),
+    ) {
+        let value = f64::from_bits(bits);
+        // With libquadmath loaded, glibc's positional path can apply '0'
+        // on the right for negative star widths. Keep negative widths in the
+        // oracle matrix without that flag and check its precedence separately.
+        let format: &[u8] = if width < 0 {
+            b"% *.*g|%+#*.*E|%*.*f\0"
+        } else {
+            b"% 0*.*g|%+#*.*E|%0*.*f\0"
+        };
+        compare_dynamic!(
+            format,
+            &[Int(width), Int(precision), Double(value),
+              Int(width), Int(precision), Double(value),
+              Int(width), Int(precision), Double(value)],
+            a = width, b = precision, c = value,
+            d = width, e = precision, f = value,
+            g = width, h = precision, i = value,
+        );
+        #[cfg(target_env = "gnu")]
+        compare_dynamic!(
+            if width < 0 { &b"%#*.*a\0"[..] } else { &b"%#0*.*a\0"[..] },
+            &[Int(width), Int(precision), Double(value)],
+            w = width, p = precision, v = value,
+        );
+    }
+
+    #[test]
+    fn dynamic_binary_char_and_string_fields_match_libc(
+        bytes in proptest::collection::vec(any::<i8>(), 0..=120),
+        width in -80_i32..=80, precision in -2_i32..=128, character in any::<i32>(),
+    ) {
+        let mut text = bytes;
+        text.push(0);
+        compare_dynamic!(
+            b"<%*.*s>%%(%*c)\0",
+            &[Int(width), Int(precision), Argument::String(&text), Int(width), Int(character)],
+            w = width, p = precision, s = text.as_ptr().cast::<libc::c_char>(), w2 = width, c = character,
+        );
     }
 }

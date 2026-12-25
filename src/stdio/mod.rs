@@ -8,6 +8,33 @@ use std::{mem, ptr};
 #[cfg(target_os = "linux")]
 use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt, path::Path};
 
+#[derive(Clone, Copy, Debug)]
+pub enum Argument<'a> {
+    Int(i32),
+    UInt(u32),
+    Long(i64),
+    ULong(u64),
+    Double(f64),
+    LongDouble(f128::f128),
+    String(&'a [i8]),
+    Pointer(usize),
+}
+
+pub fn printf(format: &[i8], args: &[Argument<'_>]) -> (i32, io::Result<()>) {
+    fprintf(&mut io::stdout().lock(), format, args)
+}
+
+pub fn fprintf<W: Write + ?Sized>(
+    stream: &mut W,
+    format: &[i8],
+    args: &[Argument<'_>],
+) -> (i32, io::Result<()>) {
+    match printf::write(stream, format, args) {
+        Ok(count) => (count, Ok(())),
+        Err(error) => (-1, Err(error)),
+    }
+}
+
 /// Reads the next byte from `r`.
 ///
 /// Returns the byte and success, `-1` and success at end-of-file, or `-1` and

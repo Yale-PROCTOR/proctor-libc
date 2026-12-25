@@ -22,7 +22,8 @@ pub use ctype::{
 };
 pub use stdio::printf;
 pub use stdio::{
-    fgetc, fgets, fputc, fputs, fread, fseek, ftell, fwrite, getchar, putchar, puts, rewind,
+    Argument, fgetc, fgets, fprintf, fputc, fputs, fread, fseek, ftell, fwrite, getchar, putchar,
+    puts, rewind,
 };
 #[cfg(target_os = "linux")]
 pub use stdio::{remove, rename};

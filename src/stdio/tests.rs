@@ -22,7 +22,8 @@ use super::printf::{
     unsigned,
 };
 use super::{
-    fgetc, fgets, fputc, fputs, fread, fseek, ftell, fwrite, getchar, putchar, puts, rewind,
+    Argument, fgetc, fgets, fprintf, fputc, fputs, fread, fseek, ftell, fwrite, getchar, putchar,
+    puts, rewind,
 };
 #[cfg(target_os = "linux")]
 use super::{remove, rename};
@@ -1210,6 +1211,11 @@ fn standard_stream_child() {
             assert_eq!(unwrap_stdio(puts(&[0])), 0);
             assert_eq!(unwrap_stdio(puts(&[-1, -128, 0])), 0);
         }
+        Ok("printf") => {
+            let format = c_string_bytes("value=%d%cx%c");
+            let arguments = [Argument::Int(-12), Argument::Int(0), Argument::Int(255)];
+            assert_eq!(unwrap_stdio(crate::printf(&format, &arguments)), 12);
+        }
         Ok(mode) => panic!("unknown standard-stream child mode: {mode}"),
         Err(error) => panic!("invalid standard-stream child mode: {error}"),
     }
@@ -1231,6 +1237,13 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
         .any(|window| window == needle)
+}
+
+#[test]
+fn printf_locks_stdout_and_writes_bytes() {
+    let output = standard_stream_command("printf").output().unwrap();
+    assert!(output.status.success());
+    assert!(contains_subslice(&output.stdout, b"value=-12\0x\xff"));
 }
 
 #[test]
@@ -2819,4 +2832,234 @@ fn fwrite_accepts_dynamically_sized_writers() {
     assert_eq!(count, 3);
     status.unwrap();
     assert_eq!(bytes, [1, 2, 3]);
+}
+
+fn formatted(format: &[u8], args: &[Argument<'_>]) -> Vec<u8> {
+    let mut output = Vec::new();
+    let count = unwrap_stdio(crate::fprintf(
+        &mut output as &mut dyn Write,
+        bytemuck::cast_slice(format),
+        args,
+    ));
+    assert_eq!(count as usize, output.len());
+    output
+}
+
+#[test]
+fn fprintf_treats_literal_and_string_data_as_bytes() {
+    use Argument::{Int, String};
+    assert_eq!(formatted(b"\0", &[]), b"");
+    assert_eq!(formatted(b"\xff%%\0%d\0", &[Int(42)]), b"\xff%");
+    assert_eq!(
+        formatted(
+            b"[%3c][%-3c][%s][%5.1s][%.2s][%.s]\0",
+            &[
+                Int(-1),
+                Int(256),
+                String(&[-128, 0, 42]),
+                String(&[0xc3_u8 as i8, 0xa9_u8 as i8, 0]),
+                String(&[65, -1]),
+                String(&[]),
+                Int(0),
+            ],
+        ),
+        b"[  \xff][\0  ][\x80][    \xc3][A\xff][]"
+    );
+}
+
+#[test]
+fn fprintf_converts_integer_arguments_to_the_requested_width_and_sign() {
+    use Argument::{Int, Long, UInt, ULong};
+    assert_eq!(
+        formatted(
+            b"%hhi/%hu/%ld/%llu/%u/%d/%hhu/%hd\0",
+            &[
+                ULong(255),
+                Int(-1),
+                UInt(u32::MAX),
+                Long(-1),
+                Long(-2),
+                ULong(u64::MAX),
+                Int(513),
+                UInt(0xffff),
+            ],
+        ),
+        b"-1/65535/4294967295/18446744073709551615/4294967294/-1/1/-1"
+    );
+}
+
+#[test]
+fn fprintf_handles_numbered_arguments_signed_stars_and_literal_percent() {
+    use Argument::{Int, Long, UInt};
+    assert_eq!(
+        formatted(
+            b"%1$+0*2$.*3$d%%[%1$ i] %3$d\0",
+            &[Int(23), Long(-8), UInt(5)],
+        ),
+        b"+00023  %[ 23] 5"
+    );
+    assert_eq!(
+        formatted(b"%0*.*d\0", &[Int(5), Int(i32::MIN), Int(10)]),
+        b"00010"
+    );
+    assert_eq!(
+        formatted(b"%#.*o/%#.0x/%+.d\0", &[Int(0), Int(0), Int(0), Int(0)]),
+        b"0//+"
+    );
+    assert_eq!(
+        formatted(
+            b"%10p/%-8p\0",
+            &[Argument::Pointer(0), Argument::Pointer(0x42)]
+        ),
+        b"     (nil)/0x42    "
+    );
+}
+
+#[test]
+fn fprintf_negative_star_width_overrides_floating_zero_padding() {
+    assert_eq!(
+        formatted(
+            b"%2$0*1$.2f|%2$0*1$.2a\0",
+            &[Argument::Int(-12), Argument::Double(1.25)],
+        ),
+        b"1.25        |0x1.40p+0   "
+    );
+}
+
+#[test]
+fn fprintf_preserves_binary128_precision() {
+    let value = Argument::LongDouble(f128::f128::parse("9007199254740993").unwrap());
+    assert_eq!(
+        formatted(b"%1$.0Lf/%1$.15Le/%1$.16LG/%1$LA\0", &[value]),
+        b"9007199254740993/9.007199254740993e+15/9007199254740993/0X1.00000000000008P+53"
+    );
+}
+
+#[test]
+fn fprintf_large_precisions_pad_before_exponents_and_trim_general() {
+    let args = [Argument::Double(1.25)];
+    let zeros = "0".repeat(1098);
+    assert_eq!(
+        formatted(b"%1$.1100f/%1$.1100e/%1$#.1101G/%1$.2147483647g\0", &args),
+        format!("1.25{zeros}/1.25{zeros}e+00/1.25{zeros}/1.25").as_bytes(),
+    );
+    assert_eq!(
+        formatted(b"%.20A\0", &[Argument::Double(1.875)]),
+        b"0X1.E0000000000000000000P+0"
+    );
+    assert_eq!(
+        formatted(b"%.2147483647F\0", &[Argument::Double(f64::INFINITY)]),
+        b"INF"
+    );
+}
+
+fn check_fprintf_error(format: &str, args: &[Argument<'_>], expected: io::ErrorKind) {
+    let (value, status) = fprintf(&mut io::sink(), &c_string_bytes(format), args);
+    assert_eq!(value, -1, "{format}");
+    assert_eq!(status.unwrap_err().kind(), expected, "{format}");
+}
+
+#[test]
+fn fprintf_returns_errors_for_unsupported_conversions_and_invalid_rust_requests() {
+    use Argument::{Double, Int, Pointer};
+    use io::ErrorKind::{InvalidInput, Unsupported};
+
+    for format in ["%n", "%hhn", "%ln", "%ls", "%lc", "%C", "%S", "%m", "%'d"] {
+        check_fprintf_error(format, &[], Unsupported);
+    }
+
+    for format in [
+        "%", "%-2", "%.", "%ll", "%..2f", "%0$d", "%3$d", "%1$d%d", "%d%2$d", "%1$*d", "%*1$d",
+        "%1$.*f", "%*2d", "%Ld", "%d%d%d", "%*.*d", "%p", "%s", "%f", "%Lf",
+    ] {
+        check_fprintf_error(format, &[Int(2), Int(3)], InvalidInput);
+    }
+    check_fprintf_error("%d", &[], InvalidInput);
+    check_fprintf_error("%d", &[Pointer(0)], InvalidInput);
+    check_fprintf_error("%s", &[Pointer(123)], InvalidInput);
+    check_fprintf_error("%p", &[Argument::String(&[0])], InvalidInput);
+    check_fprintf_error("%*d", &[Double(1.0), Int(1)], InvalidInput);
+    check_fprintf_error("%.*d", &[Double(1.0), Int(1)], InvalidInput);
+    check_fprintf_error("%Lf", &[Double(1.0)], InvalidInput);
+}
+
+#[test]
+fn fprintf_rejects_overflowing_counts_before_writing_a_huge_field() {
+    use Argument::{Double, Int};
+    use io::ErrorKind::InvalidData;
+
+    for format in [
+        "%2147483648d",
+        "%9999999999999999999999999d",
+        "x%2147483647d",
+        "%+.2147483647d",
+        "%#.2147483647x",
+    ] {
+        check_fprintf_error(format, &[Int(1)], InvalidData);
+    }
+    check_fprintf_error("%*d", &[Int(i32::MIN), Int(1)], InvalidData);
+    for format in [
+        "%.2147483647f",
+        "%.2147483647e",
+        "%#.2147483647g",
+        "%.2147483647a",
+    ] {
+        check_fprintf_error(format, &[Double(1.0)], InvalidData);
+    }
+}
+
+#[test]
+fn fprintf_handles_short_writes_and_propagates_the_first_error() {
+    struct Writer {
+        bytes: Vec<u8>,
+        limit: usize,
+        error: Option<io::ErrorKind>,
+    }
+    impl Write for Writer {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            assert!(!buf.is_empty());
+            let n = buf.len().min(2).min(self.limit - self.bytes.len());
+            if n == 0 {
+                if let Some(error) = self.error.take() {
+                    return Err(io::Error::new(error, "stream failure"));
+                }
+            }
+            self.bytes.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            panic!("unexpected flush")
+        }
+    }
+
+    let format = c_string_bytes("start%+08dend");
+    let args = [Argument::Int(123)];
+    let mut writer = Writer {
+        bytes: Vec::new(),
+        limit: usize::MAX,
+        error: None,
+    };
+    assert_eq!(unwrap_stdio(fprintf(&mut writer, &format, &args)), 16);
+    assert_eq!(writer.bytes, b"start+0000123end");
+    for kind in [
+        None,
+        Some(io::ErrorKind::Interrupted),
+        Some(io::ErrorKind::BrokenPipe),
+    ] {
+        for limit in [0, 3, 5, 7, 11, 14] {
+            let mut writer = Writer {
+                bytes: Vec::new(),
+                limit,
+                error: kind,
+            };
+            let (value, result) = fprintf(&mut writer, &format, &args);
+            assert_eq!(value, -1);
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), kind.unwrap_or(io::ErrorKind::WriteZero));
+            if kind.is_some() {
+                assert_eq!(error.to_string(), "stream failure");
+            }
+            assert_eq!(writer.bytes, &b"start+0000123end"[..limit]);
+        }
+    }
 }
