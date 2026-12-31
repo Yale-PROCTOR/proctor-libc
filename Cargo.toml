@@ -16,6 +16,7 @@ exclude = ["AGENTS.md", "rust-toolchain"]
 bytemuck = "1.25.2"
 f128 = "0.2"
 num-bigint = "0.4"
+regex-syntax = { version = "0.8", default-features = false, features = ["unicode-age"] }
 
 [dev-dependencies]
 libc = "0.2"

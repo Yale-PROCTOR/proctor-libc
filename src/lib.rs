@@ -12,6 +12,7 @@
 
 pub mod ctype;
 pub mod getopt;
+pub mod locale;
 pub mod stdio;
 pub mod stdlib;
 pub mod string;
@@ -22,6 +23,7 @@ pub use ctype::{
     isupper, isxdigit, tolower, toupper,
 };
 pub use getopt::{Getopt, LongOption, OptionArgument};
+pub use locale::{CharacterMode, MbState, locale_name};
 pub use stdio::printf;
 pub use stdio::{
     Argument, fgetc, fgets, fprintf, fputc, fputs, fread, fseek, ftell, fwrite, getchar, putchar,

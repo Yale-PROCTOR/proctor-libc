@@ -147,6 +147,7 @@ dependencies = [
  "libc",
  "num-bigint",
  "proptest",
+ "regex-syntax",
 ]
 
 [[package]]
